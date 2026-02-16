@@ -1,0 +1,450 @@
+<!doctype html>
+<html lang="ja">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>ASCII Fluid Simulator</title>
+  <style>
+    :root {
+      --bg: #0a0f14;
+      --fg: #d8f0ff;
+      --panel: #101922;
+      --accent: #5fd7ff;
+    }
+
+    * {
+      box-sizing: border-box;
+    }
+
+    body {
+      margin: 0;
+      min-height: 100vh;
+      background: radial-gradient(circle at 20% 20%, #14202c 0%, #0a0f14 45%, #05090d 100%);
+      color: var(--fg);
+      font-family: "SFMono-Regular", Menlo, Consolas, "Liberation Mono", monospace;
+      display: grid;
+      place-items: center;
+      padding: 1rem;
+    }
+
+    .wrap {
+      width: min(100%, 1100px);
+      background: linear-gradient(180deg, #111a24 0%, #0a1018 100%);
+      border: 1px solid #1f3344;
+      border-radius: 12px;
+      overflow: hidden;
+      box-shadow: 0 20px 70px rgba(0, 0, 0, 0.5);
+    }
+
+    .toolbar {
+      background: var(--panel);
+      border-bottom: 1px solid #1f3344;
+      display: flex;
+      gap: 0.5rem;
+      align-items: center;
+      justify-content: space-between;
+      padding: 0.65rem 0.9rem;
+      font-size: 0.85rem;
+      flex-wrap: wrap;
+    }
+
+    .badge {
+      color: #9fd4eb;
+    }
+
+    .controls {
+      display: flex;
+      gap: 0.5rem;
+      align-items: center;
+    }
+
+    button {
+      background: #0e2533;
+      color: #cceeff;
+      border: 1px solid #25526a;
+      border-radius: 8px;
+      padding: 0.4rem 0.7rem;
+      cursor: pointer;
+      font-size: 0.8rem;
+    }
+
+    button:hover {
+      border-color: var(--accent);
+      color: #e9faff;
+    }
+
+    button.active {
+      background: #1a3a52;
+      border-color: var(--accent);
+      color: #fff;
+    }
+
+    select {
+      background: #0e2533;
+      color: #cceeff;
+      border: 1px solid #25526a;
+      border-radius: 8px;
+      padding: 0.35rem 0.5rem;
+      font-size: 0.8rem;
+      cursor: pointer;
+    }
+
+    .screen {
+      overflow: auto;
+      max-height: calc(100vh - 120px);
+      cursor: crosshair;
+      user-select: none;
+      touch-action: none;
+      background: #060a0e;
+    }
+
+    canvas {
+      display: block;
+      width: 100%;
+    }
+
+    .hint {
+      color: #8db9cf;
+      font-size: 0.8rem;
+    }
+  </style>
+</head>
+<body>
+  <main class="wrap">
+    <div class="toolbar">
+      <span class="badge">ASCII Fluid · Colorful</span>
+      <span class="hint">drag to create flow / hold click for intensity</span>
+      <div class="controls">
+        <select id="paletteSelect">
+          <option value="rainbow">Rainbow</option>
+          <option value="fire">Fire</option>
+          <option value="ocean">Ocean</option>
+          <option value="neon">Neon</option>
+          <option value="pastel">Pastel</option>
+        </select>
+        <button id="resetBtn" type="button">Reset</button>
+      </div>
+    </div>
+    <div class="screen" id="screen">
+      <canvas id="canvas"></canvas>
+    </div>
+  </main>
+
+  <script>
+    (() => {
+      const SIM_W = 140;
+      const SIM_H = 80;
+      const SIZE = SIM_W * SIM_H;
+      const DT = 0.12;
+      const DAMPING = 0.993;
+      const DYE_DISSIPATION = 0.992;
+      const PRESSURE_ITERS = 22;
+      const FORCE_RADIUS = 4;
+      const CHARS = " .,:-~=+*#%@";
+
+      const u = new Float32Array(SIZE);
+      const v = new Float32Array(SIZE);
+      const u0 = new Float32Array(SIZE);
+      const v0 = new Float32Array(SIZE);
+      const dye = new Float32Array(SIZE);
+      const dye0 = new Float32Array(SIZE);
+      const dyeHue = new Float32Array(SIZE);
+      const dyeHue0 = new Float32Array(SIZE);
+      const div = new Float32Array(SIZE);
+      const p = new Float32Array(SIZE);
+      const p0 = new Float32Array(SIZE);
+
+      const canvas = document.getElementById("canvas");
+      const ctx = canvas.getContext("2d");
+      const screenEl = document.getElementById("screen");
+      const resetBtn = document.getElementById("resetBtn");
+      const paletteSelect = document.getElementById("paletteSelect");
+
+      let pointerDown = false;
+      let pointer = { x: SIM_W * 0.5, y: SIM_H * 0.5, px: SIM_W * 0.5, py: SIM_H * 0.5, active: false };
+      let currentPalette = "rainbow";
+      let time = 0;
+
+      // Canvas sizing
+      const CHAR_W = 8;
+      const CHAR_H = 11;
+      canvas.width = SIM_W * CHAR_W;
+      canvas.height = SIM_H * CHAR_H;
+
+      // Color palettes
+      const palettes = {
+        rainbow(hue, intensity) {
+          const h = ((hue * 360) + time * 10) % 360;
+          const s = 80 + intensity * 20;
+          const l = 10 + intensity * 55;
+          return `hsl(${h},${s}%,${l}%)`;
+        },
+        fire(hue, intensity) {
+          const r = Math.min(255, intensity * 400);
+          const g = Math.min(255, Math.max(0, intensity * 255 - 60));
+          const b = Math.min(255, Math.max(0, intensity * 120 - 80));
+          return `rgb(${r|0},${g|0},${b|0})`;
+        },
+        ocean(hue, intensity) {
+          const h = 180 + hue * 60 + Math.sin(time * 0.5) * 15;
+          const s = 60 + intensity * 40;
+          const l = 8 + intensity * 55;
+          return `hsl(${h},${s}%,${l}%)`;
+        },
+        neon(hue, intensity) {
+          const h = ((hue * 360) + time * 20) % 360;
+          const s = 100;
+          const l = intensity * 65;
+          return `hsl(${h},${s}%,${l}%)`;
+        },
+        pastel(hue, intensity) {
+          const h = ((hue * 360) + time * 8) % 360;
+          const s = 50 + intensity * 30;
+          const l = 15 + intensity * 60;
+          return `hsl(${h},${s}%,${l}%)`;
+        }
+      };
+
+      paletteSelect.addEventListener("change", (e) => {
+        currentPalette = e.target.value;
+      });
+
+      function idx(x, y) {
+        return x + y * SIM_W;
+      }
+
+      function clamp(n, min, max) {
+        return n < min ? min : n > max ? max : n;
+      }
+
+      function sample(arr, x, y) {
+        x = clamp(x, 0, SIM_W - 1);
+        y = clamp(y, 0, SIM_H - 1);
+        const x0 = x | 0;
+        const y0 = y | 0;
+        const x1 = Math.min(x0 + 1, SIM_W - 1);
+        const y1 = Math.min(y0 + 1, SIM_H - 1);
+        const sx = x - x0;
+        const sy = y - y0;
+        return (arr[idx(x0, y0)] * (1 - sx) * (1 - sy)
+              + arr[idx(x1, y0)] * sx * (1 - sy)
+              + arr[idx(x0, y1)] * (1 - sx) * sy
+              + arr[idx(x1, y1)] * sx * sy);
+      }
+
+      function clearField() {
+        u.fill(0); v.fill(0); u0.fill(0); v0.fill(0);
+        dye.fill(0); dye0.fill(0);
+        dyeHue.fill(0); dyeHue0.fill(0);
+        div.fill(0); p.fill(0); p0.fill(0);
+      }
+
+      function enforceBoundaries(arr, isVelocityX, isVelocityY) {
+        for (let x = 0; x < SIM_W; x++) {
+          arr[idx(x, 0)] = isVelocityY ? 0 : arr[idx(x, 1)];
+          arr[idx(x, SIM_H - 1)] = isVelocityY ? 0 : arr[idx(x, SIM_H - 2)];
+        }
+        for (let y = 0; y < SIM_H; y++) {
+          arr[idx(0, y)] = isVelocityX ? 0 : arr[idx(1, y)];
+          arr[idx(SIM_W - 1, y)] = isVelocityX ? 0 : arr[idx(SIM_W - 2, y)];
+        }
+      }
+
+      function advect(dst, src, velX, velY, dt) {
+        for (let y = 0; y < SIM_H; y++) {
+          for (let x = 0; x < SIM_W; x++) {
+            const i = idx(x, y);
+            const bx = x - velX[i] * dt;
+            const by = y - velY[i] * dt;
+            dst[i] = sample(src, bx, by);
+          }
+        }
+      }
+
+      function addPointerForce() {
+        if (!pointer.active) return;
+        const dx = pointer.x - pointer.px;
+        const dy = pointer.y - pointer.py;
+        const speed = Math.hypot(dx, dy);
+        const inject = pointerDown ? 2.2 : 1.25;
+        const force = Math.min(6, speed * 1.4 + 0.4);
+        const radiusSq = FORCE_RADIUS * FORCE_RADIUS;
+
+        // Compute hue from velocity angle
+        const angle = Math.atan2(dy, dx);
+        const hue = (angle / (Math.PI * 2) + 0.5) % 1.0;
+
+        const minX = Math.max(1, Math.floor(pointer.x - FORCE_RADIUS));
+        const maxX = Math.min(SIM_W - 2, Math.ceil(pointer.x + FORCE_RADIUS));
+        const minY = Math.max(1, Math.floor(pointer.y - FORCE_RADIUS));
+        const maxY = Math.min(SIM_H - 2, Math.ceil(pointer.y + FORCE_RADIUS));
+
+        for (let y = minY; y <= maxY; y++) {
+          for (let x = minX; x <= maxX; x++) {
+            const ox = x - pointer.x;
+            const oy = y - pointer.y;
+            const d2 = ox * ox + oy * oy;
+            if (d2 > radiusSq) continue;
+            const falloff = Math.exp(-d2 * 0.24);
+            const i = idx(x, y);
+            u[i] += dx * force * falloff;
+            v[i] += dy * force * falloff;
+            const addDye = inject * falloff;
+            const oldDye = dye[i];
+            const newDye = Math.min(1.6, oldDye + addDye);
+            dye[i] = newDye;
+            // Blend hue weighted by new dye contribution
+            if (newDye > 0.001) {
+              const blend = addDye / (oldDye + addDye + 0.001);
+              dyeHue[i] = lerpHue(dyeHue[i], hue, blend);
+            }
+          }
+        }
+      }
+
+      function lerpHue(h1, h2, t) {
+        // Circular lerp for hue [0,1]
+        let diff = h2 - h1;
+        if (diff > 0.5) diff -= 1;
+        if (diff < -0.5) diff += 1;
+        let result = h1 + diff * t;
+        if (result < 0) result += 1;
+        if (result >= 1) result -= 1;
+        return result;
+      }
+
+      function project() {
+        for (let y = 1; y < SIM_H - 1; y++) {
+          for (let x = 1; x < SIM_W - 1; x++) {
+            const i = idx(x, y);
+            const d = (u[idx(x + 1, y)] - u[idx(x - 1, y)] + v[idx(x, y + 1)] - v[idx(x, y - 1)]) * 0.5;
+            div[i] = -d;
+            p[i] = 0;
+          }
+        }
+
+        for (let k = 0; k < PRESSURE_ITERS; k++) {
+          for (let y = 1; y < SIM_H - 1; y++) {
+            for (let x = 1; x < SIM_W - 1; x++) {
+              const i = idx(x, y);
+              p0[i] = (div[i] + p[idx(x + 1, y)] + p[idx(x - 1, y)] + p[idx(x, y + 1)] + p[idx(x, y - 1)]) * 0.25;
+            }
+          }
+          p.set(p0);
+          enforceBoundaries(p, false, false);
+        }
+
+        for (let y = 1; y < SIM_H - 1; y++) {
+          for (let x = 1; x < SIM_W - 1; x++) {
+            const i = idx(x, y);
+            u[i] -= (p[idx(x + 1, y)] - p[idx(x - 1, y)]) * 0.5;
+            v[i] -= (p[idx(x, y + 1)] - p[idx(x, y - 1)]) * 0.5;
+          }
+        }
+        enforceBoundaries(u, true, false);
+        enforceBoundaries(v, false, true);
+      }
+
+      function step() {
+        u0.set(u);
+        v0.set(v);
+        dye0.set(dye);
+        dyeHue0.set(dyeHue);
+
+        advect(u, u0, u0, v0, DT);
+        advect(v, v0, u0, v0, DT);
+        enforceBoundaries(u, true, false);
+        enforceBoundaries(v, false, true);
+
+        addPointerForce();
+        project();
+
+        advect(dye, dye0, u, v, DT);
+        advect(dyeHue, dyeHue0, u, v, DT);
+
+        for (let i = 0; i < SIZE; i++) {
+          u[i] *= DAMPING;
+          v[i] *= DAMPING;
+          dye[i] *= DYE_DISSIPATION;
+        }
+      }
+
+      function render() {
+        time += 0.016;
+        const colorFn = palettes[currentPalette];
+
+        ctx.fillStyle = "#060a0e";
+        ctx.fillRect(0, 0, canvas.width, canvas.height);
+
+        ctx.font = `${CHAR_H}px "SFMono-Regular", Menlo, Consolas, monospace`;
+        ctx.textBaseline = "top";
+
+        const maxC = CHARS.length - 1;
+
+        for (let y = 0; y < SIM_H; y++) {
+          for (let x = 0; x < SIM_W; x++) {
+            const i = idx(x, y);
+            const speed = Math.hypot(u[i], v[i]);
+            const signal = clamp(dye[i] * 0.74 + speed * 0.09, 0, 1);
+            if (signal < 0.02) continue; // skip empty cells
+
+            const ci = Math.min(maxC, (signal * maxC) | 0);
+            if (ci === 0) continue;
+
+            const hue = dyeHue[i];
+            ctx.fillStyle = colorFn(hue, signal);
+            ctx.fillText(CHARS[ci], x * CHAR_W, y * CHAR_H);
+          }
+        }
+      }
+
+      function frame() {
+        step();
+        render();
+        requestAnimationFrame(frame);
+      }
+
+      function toSimCoords(clientX, clientY) {
+        const rect = canvas.getBoundingClientRect();
+        const nx = clamp((clientX - rect.left) / Math.max(1, rect.width), 0, 1);
+        const ny = clamp((clientY - rect.top) / Math.max(1, rect.height), 0, 1);
+        return {
+          x: nx * (SIM_W - 1),
+          y: ny * (SIM_H - 1)
+        };
+      }
+
+      function onPointerMove(e) {
+        const pxy = toSimCoords(e.clientX, e.clientY);
+        pointer.px = pointer.active ? pointer.x : pxy.x;
+        pointer.py = pointer.active ? pointer.y : pxy.y;
+        pointer.x = pxy.x;
+        pointer.y = pxy.y;
+        pointer.active = true;
+      }
+
+      function onPointerDown(e) {
+        pointerDown = true;
+        onPointerMove(e);
+      }
+
+      function onPointerUp() {
+        pointerDown = false;
+      }
+
+      screenEl.addEventListener("pointermove", onPointerMove);
+      screenEl.addEventListener("pointerdown", onPointerDown);
+      window.addEventListener("pointerup", onPointerUp);
+      screenEl.addEventListener("pointerleave", () => {
+        pointer.active = false;
+      });
+
+      resetBtn.addEventListener("click", clearField);
+
+      clearField();
+      render();
+      requestAnimationFrame(frame);
+    })();
+  </script>
+</body>
+</html>
